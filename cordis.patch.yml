@@ -1,0 +1,4 @@
+- insert:
+    - id: im-email
+      name: '@k-superstar/dsh-email'
+      config: {}
