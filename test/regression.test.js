@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerHooks } from 'node:module';
 import { ImapFlow } from 'imapflow';
-import { EmailBridge } from '../lib/bridge.js';
+import { EmailBridge, MAIL_KINDS, composeOutbound } from '../lib/bridge.js';
 
 const home = await mkdtemp(join(tmpdir(), 'email-regression-'));
 const hook = registerHooks({ resolve(specifier, context, next) {
@@ -312,6 +312,143 @@ test('unbound and archived sessions retain their binding and await explicit sele
   const entry = { sessionId: 'archived' };
   await assert.rejects(b.ensureAgent(entry), /已归档/);
   assert.equal(entry.sessionId, 'archived');
+});
+
+test('session events, not text length, decide the mail boundary and type', async () => {
+  const b = bridge();
+  b.running = true;
+  const entry = { addr: 'a@example.invalid', sessionId: 's1', lastSubject: 'Re: 任务A', lastInboundMessageId: '<in1@example.invalid>' };
+  b.state.senders[entry.addr] = entry;
+  const sent = [];
+  b.sendReply = async (_, text, id, fragment) => { sent.push({ text, id, fragment }); };
+  const event = (type, seq, data) => ({ type, seq, data });
+  b.onTurnStart(entry, 's1', event('turn/start', 1, { turn: 4 }));
+  await b.onAssistantMessage(entry, 's1', event('assistant/message', 2, { turn: 4, message: { content: [{ type: 'text', text: '片段一' }, { type: 'tool_use' }] } }));
+  // 同一条助手事件重复投递不能变成两封邮件。
+  await b.onAssistantMessage(entry, 's1', event('assistant/message', 2, { turn: 4, message: { content: [{ type: 'text', text: '片段一' }] } }));
+  await b.onAssistantMessage(entry, 's1', event('assistant/message', 3, { turn: 4, message: { content: [{ type: 'text', text: '片段二' }] } }));
+  await b.onTurnEnd(entry, 's1', event('turn/end', 4, { turn: 4, reason: { kind: 'answer' } }));
+  assert.deepEqual(sent.map(m => m.fragment.kind), [MAIL_KINDS.PROGRESS, MAIL_KINDS.PROGRESS, MAIL_KINDS.COMPLETED]);
+  assert.deepEqual(sent.map(m => m.fragment.sequence), [1, 2, 3]);
+  assert.deepEqual(sent.map(m => m.fragment.turnId), ['s1:4', 's1:4', 's1:4']);
+  assert.equal(sent[0].text, '片段一');
+  assert.match(sent[2].text, /本轮执行结束/);
+  assert.equal(b.state.outbox.length, 0);
+  assert.equal(entry.outboundHistory.length, 3);
+  assert.equal(entry.lastTurnId, 's1:4');
+});
+
+test('failed and forked turns end differently, and empty turns stay silent', async () => {
+  const b = bridge();
+  b.running = true;
+  const entry = { addr: 'b@example.invalid', sessionId: 's2', lastSubject: '任务B' };
+  b.state.senders[entry.addr] = entry;
+  const sent = [];
+  b.sendReply = async (_, text, id, fragment) => { sent.push({ text, id, fragment }); };
+  const event = (type, seq, data) => ({ type, seq, data });
+  // 纯工具轮：没有任何可读输出，不发信。
+  b.onTurnStart(entry, 's2', event('turn/start', 1, { turn: 1 }));
+  await b.onTurnEnd(entry, 's2', event('turn/end', 2, { turn: 1, reason: { kind: 'answer' } }));
+  assert.equal(sent.length, 0);
+  b.onTurnStart(entry, 's2', event('turn/start', 3, { turn: 2 }));
+  await b.onAssistantMessage(entry, 's2', event('assistant/message', 4, { turn: 2, message: { content: [{ type: 'text', text: '做到一半' }] } }));
+  await b.onTurnEnd(entry, 's2', event('turn/end', 5, { turn: 2, reason: { kind: 'error', cause: new Error('模型超时') } }));
+  assert.deepEqual(sent.map(m => m.fragment.kind), [MAIL_KINDS.PROGRESS, MAIL_KINDS.FAILED]);
+  assert.match(sent[1].text, /模型超时/);
+  b.onTurnStart(entry, 's2', event('turn/start', 6, { turn: 3 }));
+  await b.onAssistantMessage(entry, 's2', event('assistant/message', 7, { turn: 3, message: { content: [{ type: 'text', text: '分叉前输出' }] } }));
+  await b.onTurnEnd(entry, 's2', event('turn/end', 8, { turn: 3, reason: { kind: 'forked' } }));
+  assert.deepEqual(sent.map(m => m.fragment.kind), [MAIL_KINDS.PROGRESS, MAIL_KINDS.FAILED, MAIL_KINDS.PROGRESS]);
+});
+
+test('approval requests notify without blocking and only once per call', async () => {
+  const listeners = new Map();
+  const ctx = {
+    logger: quiet,
+    get: () => undefined,
+    on(name, callback) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(callback);
+      return () => listeners.get(name).delete(callback);
+    },
+  };
+  const b = bridge(ctx);
+  b.running = true;
+  const entry = { addr: 'c@example.invalid', sessionId: 's3', lastSubject: '任务C' };
+  b.state.senders[entry.addr] = entry;
+  const sent = [];
+  b.sendReply = async (_, text, id, fragment) => { sent.push({ text, id, fragment }); };
+  b.wireSessionEvents();
+  let released = 0;
+  const request = { agent: { session: { id: 's3' } }, callId: 'call-1', toolCall: { name: 'shell', title: '执行命令' } };
+  for (const callback of listeners.get('approval/request')) callback(request, () => { released += 1; });
+  await b.flushReplies();
+  assert.equal(released, 1, 'approval hook must not block the host');
+  assert.deepEqual(sent.map(m => m.fragment.kind), [MAIL_KINDS.ACTION_REQUIRED]);
+  assert.match(sent[0].text, /需要你确认/);
+  for (const callback of listeners.get('approval/request')) callback(request, () => { released += 1; });
+  await b.flushReplies();
+  assert.equal(sent.length, 1, 'same call must not mail twice');
+  await b.stop();
+  assert.equal(listeners.get('approval/request').size, 0);
+});
+
+test('fragments carry correlation headers and thread through references', () => {
+  const entry = {
+    lastSubject: 'Re: 任务A',
+    lastInboundMessageId: '<in1@example.invalid>',
+    lastInboundRefs: ['<root@example.invalid>', '<in1@example.invalid>'],
+    lastOutboundMessageId: undefined,
+    lastTurnId: undefined,
+  };
+  const first = composeOutbound({ entry, id: 'id-1', fragment: { kind: 'PROGRESS', sessionId: 's1', turnId: 's1:4', sequence: 1 } });
+  assert.equal(first.messageId, '<id-1@dsh-email.local>');
+  assert.equal(first.subject, 'Re: [PROGRESS] 任务A');
+  assert.equal(first.inReplyTo, '<in1@example.invalid>');
+  assert.deepEqual(first.references, ['<root@example.invalid>', '<in1@example.invalid>']);
+  assert.deepEqual(first.headers, {
+    'X-DSH-Kind': 'PROGRESS', 'X-DSH-Session-Id': 's1', 'X-DSH-Turn-Id': 's1:4', 'X-DSH-Sequence': '1',
+  });
+  entry.lastTurnId = 's1:4';
+  entry.lastOutboundMessageId = first.messageId;
+  const second = composeOutbound({ entry, id: 'id-2', fragment: { kind: 'COMPLETED', sessionId: 's1', turnId: 's1:4', sequence: 2 } });
+  assert.equal(second.inReplyTo, '<id-1@dsh-email.local>', 'same turn chains onto the previous fragment');
+  assert.deepEqual(second.references, ['<root@example.invalid>', '<in1@example.invalid>', '<id-1@dsh-email.local>']);
+  const nextTurn = composeOutbound({ entry, id: 'id-3', fragment: { kind: 'PROGRESS', sessionId: 's1', turnId: 's1:5', sequence: 1 } });
+  assert.equal(nextTurn.inReplyTo, '<in1@example.invalid>', 'a new turn answers the latest inbound mail');
+  const legacy = composeOutbound({ entry: { lastSubject: 'x' }, id: 'id-4' });
+  assert.equal(legacy.subject, 'Re: x');
+  assert.deepEqual(legacy.headers, {});
+  assert.equal(legacy.inReplyTo, undefined);
+});
+
+test('a reply quoting an older fragment is flagged before reaching the agent', async () => {
+  const b = bridge();
+  const entry = {
+    addr: 'd@example.invalid',
+    sessionId: 's4',
+    lastSubject: '任务D',
+    lastTurnId: 's4:7',
+    outboundHistory: [{ messageId: '<old@dsh-email.local>', turnId: 's4:5', sequence: 3, kind: 'PROGRESS' }],
+  };
+  b.state.senders[entry.addr] = entry;
+  let delivered = '';
+  b.ensureAgent = async () => ({ followup: message => { delivered = message.content[0].text; } });
+  b.onPersist = async () => {};
+  assert.match(b.lateReplyNote(entry, ['<old@dsh-email.local>']), /较早的会话片段 #3/);
+  assert.equal(b.lateReplyNote(entry, ['<unknown@example.invalid>']), '');
+  await b.handleInbound(Buffer.from([
+    'From: d@example.invalid',
+    'Subject: 任务D',
+    'Message-ID: <in9@example.invalid>',
+    'References: <old@dsh-email.local>',
+    '',
+    '接着做',
+  ].join('\r\n')), 11);
+  assert.match(delivered, /较早的会话片段 #3[\s\S]*接着做/);
+  assert.equal(entry.lastInboundMessageId, '<in9@example.invalid>');
+  entry.outboundHistory[0].turnId = 's4:7';
+  assert.equal(b.lateReplyNote(entry, ['<old@dsh-email.local>']), '', 'current turn replies are not late');
 });
 
 test('session choices use host titles and contain only available workspace sessions', async () => {

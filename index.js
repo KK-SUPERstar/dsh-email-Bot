@@ -164,6 +164,8 @@ export async function apply(ctx, _config) {
           configured: hasConfig(),
           lastError: bridge?.lastError ?? '',
           config: currentConfig ? safeConfig(currentConfig) : null,
+          outboxPending: state?.outbox?.length ?? 0,
+          mailKinds: ['PROGRESS', 'ACTION_REQUIRED', 'COMPLETED', 'FAILED'],
           senders: Object.values(state?.senders ?? {}).map((s) => ({
             addr: s.addr,
             sessionId: s.sessionId,

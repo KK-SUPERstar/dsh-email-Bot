@@ -1,6 +1,24 @@
 {
   "name": "@k-superstar/dsh-email",
-  "version": "1.0.1",
+  "version": "1.1.0",
+  "description": "把 DeepSeek Harness 会话变成一条邮件线程：IMAP 收信发起/续接会话，SMTP 按会话事件分批回信（PROGRESS / ACTION_REQUIRED / COMPLETED / FAILED）。",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "cordis",
+    "email",
+    "imap",
+    "smtp",
+    "agent"
+  ],
+  "homepage": "https://github.com/KK-SUPERstar/dsh-email-Bot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KK-SUPERstar/dsh-email-Bot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KK-SUPERstar/dsh-email-Bot/issues"
+  },
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -14,6 +32,12 @@
     "client.js",
     "cordis.patch.yml"
   ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/regression.test.js"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -32,5 +56,8 @@
     "mailparser": "^3.15.2",
     "nodemailer": "^10.6.3"
   },
-  "description": "通过 IMAP 收信、SMTP 回信，将邮箱绑定到 DeepSeek Harness 工作区中的已有会话，持续发送任务并接收助手回复。"
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }
